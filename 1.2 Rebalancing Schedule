@@ -1,0 +1,181 @@
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Callable, Literal
+import numpy as np
+import pandas as pd
+
+
+@dataclass(frozen=True)
+class ScheduleConfig:
+    """General configuration for a point-in-time rebalancing schedule."""
+    start_date: str
+    end_date: str
+    frequency: Literal["M", "Q", "SA", "A"] = "Q"
+    cutoff_days: int = 10
+    announcement_days: int = 5
+    day_count_mode: Literal["calendar", "business"] = "business"
+
+
+def generate_effective_dates(config: ScheduleConfig) -> pd.DatetimeIndex:
+    """Generate period-end effective rebalance dates between start_date and end_date."""
+    start = pd.Timestamp(config.start_date)
+    end = pd.Timestamp(config.end_date)
+
+    freq_map = {
+        "M": "ME",
+        "Q": "QE",
+        "SA": "2QE",
+        "A": "YE",
+    }
+    period_ends = pd.date_range(start=start, end=end, freq=freq_map[config.frequency])
+    return pd.DatetimeIndex(period_ends, name="effective_date")
+
+
+def build_timeline(config: ScheduleConfig) -> pd.DataFrame:
+    """Map each effective date back to a cut-off date and announcement date."""
+    if config.cutoff_days < config.announcement_days:
+        raise ValueError("cutoff_days must be greater than or equal to announcement_days.")
+
+    effective_dates = generate_effective_dates(config)
+
+    if config.day_count_mode == "business":
+        cutoff_dates = effective_dates - pd.offsets.BDay(config.cutoff_days)
+        announcement_dates = effective_dates - pd.offsets.BDay(config.announcement_days)
+    elif config.day_count_mode == "calendar":
+        cutoff_dates = effective_dates - pd.Timedelta(days=config.cutoff_days)
+        announcement_dates = effective_dates - pd.Timedelta(days=config.announcement_days)
+    else:
+        raise ValueError(f"Unsupported day_count_mode: {config.day_count_mode}")
+
+    return pd.DataFrame(
+        {
+            "cutoff_date": cutoff_dates,
+            "announcement_date": announcement_dates,
+            "effective_date": effective_dates,
+        }
+    )
+
+
+def filter_active_interval(
+    df: pd.DataFrame,
+    as_of_date: pd.Timestamp,
+    id_col: str = "entity_id",
+    start_col: str = "start_date",
+    end_col: str = "end_date",
+) -> pd.DataFrame:
+    """
+    Filter rows active on `as_of_date` using half-open intervals [start_date, end_date).
+    A missing (`NaT`) end date indicates the interval remains open as of `as_of_date`.
+    """
+    dt = pd.Timestamp(as_of_date)
+    starts = pd.to_datetime(df[start_col]) <= dt
+    ends = df[end_col].isna() | (dt < pd.to_datetime(df[end_col]))
+    return df.loc[starts & ends, [id_col, start_col, end_col]].copy()
+
+
+def audit_reconstitution(
+    intervals_df: pd.DataFrame,
+    timeline_df: pd.DataFrame,
+    id_col: str = "entity_id",
+    start_col: str = "start_date",
+    end_col: str = "end_date",
+) -> pd.DataFrame:
+    """
+    Track active counts, additions, removals, and interval closures across a schedule.
+    Evaluates membership at `cutoff_date` and checks if membership ends by `effective_date`.
+    """
+    records: list[dict] = []
+    prev_ids: set | None = None
+
+    for row in timeline_df.itertuples(index=False):
+        cutoff_active = filter_active_interval(
+            intervals_df, row.cutoff_date, id_col=id_col, start_col=start_col, end_col=end_col
+        )
+        effective_active = filter_active_interval(
+            intervals_df, row.effective_date, id_col=id_col, start_col=start_col, end_col=end_col
+        )
+
+        cutoff_set = set(cutoff_active[id_col])
+        effective_set = set(effective_active[id_col])
+        closed_before_effective = cutoff_set - effective_set
+        live_set = cutoff_set - closed_before_effective
+
+        if prev_ids is None:
+            added = len(live_set)
+            removed = 0
+            turnover = np.nan
+        else:
+            added = len(live_set - prev_ids)
+            removed = len(prev_ids - live_set)
+            denom = 0.5 * (len(prev_ids) + len(live_set))
+            turnover = (0.5 * (added + removed) / denom) if denom > 0 else 0.0
+
+        records.append(
+            {
+                "cutoff_date": row.cutoff_date,
+                "announcement_date": row.announcement_date,
+                "effective_date": row.effective_date,
+                "active_at_cutoff": len(cutoff_set),
+                "closed_before_effective": len(closed_before_effective),
+                "active_at_effective": len(live_set),
+                "added": added,
+                "removed": removed,
+                "turnover": turnover,
+            }
+        )
+        prev_ids = live_set
+
+    return pd.DataFrame(records)
+
+
+def should_reweight(
+    current_weights: pd.Series,
+    target_weights: pd.Series,
+    mode: Literal["calendar", "threshold", "hybrid"] = "calendar",
+    tolerance: float = 0.0,
+    is_scheduled_date: bool = True,
+    metric_fn: Callable[[pd.Series, pd.Series], float] | None = None,
+) -> bool:
+    """
+    Decide whether to reweight under calendar, threshold, or hybrid rules.
+    Defaults to maximum absolute weight drift if no custom drift metric is supplied.
+    """
+    aligned_curr, aligned_targ = current_weights.align(target_weights, fill_value=0.0)
+    drift = (
+        metric_fn(aligned_curr, aligned_targ)
+        if metric_fn is not None
+        else float((aligned_curr - aligned_targ).abs().max())
+    )
+
+    if mode == "calendar":
+        return is_scheduled_date
+    if mode == "threshold":
+        return drift > tolerance
+    if mode == "hybrid":
+        return is_scheduled_date and (drift > tolerance)
+    raise ValueError(f"Unsupported mode: {mode}")
+
+
+if __name__ == "__main__":
+    sample_intervals = pd.DataFrame(
+        {
+            "entity_id": ["A", "B", "C", "D"],
+            "start_date": pd.to_datetime(["2020-01-01", "2020-01-01", "2021-05-10", "2020-06-01"]),
+            "end_date": pd.to_datetime([pd.NaT, "2022-08-15", pd.NaT, "2021-11-20"]),
+        }
+    )
+
+    cfg = ScheduleConfig(
+        start_date="2020-01-01",
+        end_date="2022-12-31",
+        frequency="Q",
+        cutoff_days=10,
+        announcement_days=5,
+        day_count_mode="business",
+    )
+    timeline_df = build_timeline(cfg)
+    audit_df = audit_reconstitution(sample_intervals, timeline_df)
+
+    print(timeline_df.head())
+    print(audit_df.head())
